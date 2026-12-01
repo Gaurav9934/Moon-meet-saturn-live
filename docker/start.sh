@@ -212,7 +212,7 @@ trap 'kill "$CLOCK_PID" 2>/dev/null || true; [ -n "$SUBS_PID" ] && kill "$SUBS_P
 # Static panel text (unchanged across videos)
 #############################################
 
-printf 'M O O N   M E E T S   S A T U R N' > "$ASSET_DIR/title1.txt"
+printf 'M O O N   M E E T   S A T U R N' > "$ASSET_DIR/title1.txt"
 printf 'R A R E   C E L E S T I A L   E V E N T' > "$ASSET_DIR/title2.txt"
 printf 'T O N I G H T S   S K Y   E V E N T' > "$ASSET_DIR/header.txt"
 printf 'CELESTIAL EVENT LIVE' > "$ASSET_DIR/eyebrow.txt"
