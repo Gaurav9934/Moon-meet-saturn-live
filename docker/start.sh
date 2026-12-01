@@ -23,54 +23,24 @@ if [ -z "${YOUTUBE_API_KEY:-}" ] || [ -z "${YOUTUBE_CHANNEL_ID:-}" ]; then
 fi
 
 echo "========================================"
-echo "Starting 24/7 YouTube Stream (Moon Meets Saturn)"
+echo "Starting 24/7 YouTube Stream (Documentary Overlay)"
 echo "Output Resolution : 1280x720 (720p — sized for a 2-core CI runner)"
 echo "FPS               : 30"
 echo "========================================"
 
 FONT="font.ttf"
+GOLD="0xE8A33D"
 RED="0xE8453C"
 ASSET_DIR="panel_assets"
-INFO_FILE="saturn_headlines.txt"   # optional override pool, one headline per line
-FACTS_FILE="saturn_facts.txt"      # optional override pool, one fact per line
+INFO_FILE="galaxy_info.txt"
 SLOT=6            # seconds each headline is shown
 FACT_SLOT=8       # seconds each fun fact is shown
 TICKER_SPEED=110  # pixels/second for the bottom ticker scroll
 CHANNEL_NAME="Technical Talk India"
-CREDIT_TEXT="Footage\: NASA"       # change to match the real source of your videos
 SHADOW="shadowcolor=black@0.6:shadowx=1:shadowy=1"
 HEADLINE_FONTSIZE=21
 HEADLINE_LINE_SPACING=9
 HEADLINE_LINE_H=$((HEADLINE_FONTSIZE + HEADLINE_LINE_SPACING))
-MAX_HEADLINES=14   # progress dots only fit this many inside the panel
-MAX_FACTS=12       # fewer drawtext filters = less load on a 2-core runner
-
-#############################################
-# Event countdown
-# Moon-Saturn conjunction: 18 Dec 2026, about
-# 10:19 UTC (3:49 PM IST). Edit for later events.
-#############################################
-EVENT_UTC="2026-12-18 10:19:00"
-EVENT_WINDOW=43200   # +/- seconds treated as "event is on" (12 hours)
-
-#############################################
-# Themes
-#   saturn : warm gold on deep brown-black
-#   lunar  : silver-blue moonlight
-#   nebula : violet and pink
-#   aurora : teal and green
-#   auto   : switch to the next theme on every video
-#############################################
-THEME="${THEME:-auto}"
-THEME_LIST=(saturn lunar nebula aurora)
-case "$THEME" in
-    auto|saturn|lunar|nebula|aurora) ;;
-    *) echo "WARNING: unknown THEME '$THEME', using auto"; THEME=auto ;;
-esac
-
-# Set to true ONLY if overlay.png has transparent areas. It is then drawn on
-# top of the video. (An opaque overlay.png on top would hide the video.)
-OVERLAY_ON_TOP="${OVERLAY_ON_TOP:-false}"
 
 # Don't show "N watching now" until the live viewer count reaches this
 # many — a very low number (e.g. "5 watching") reads worse to a new
@@ -78,7 +48,7 @@ OVERLAY_ON_TOP="${OVERLAY_ON_TOP:-false}"
 VIEWER_MIN_TO_SHOW=10
 
 # Approximate center + radius (in 1280x720 output coordinates) of the
-# subscribe icon baked into overlay.png, used to draw a pulsing accent
+# subscribe icon baked into overlay.png, used to draw a pulsing gold
 # ring around it every few seconds so it catches the eye. Adjust these
 # three numbers to match the icon's actual position in your overlay.png
 # — the defaults below are an estimate for the bottom-right corner.
@@ -92,13 +62,16 @@ SUB_ICON_R=20
 ENABLE_BUMPER=true
 BUMPER_DURATION=5   # seconds
 BUMPER_MESSAGES=(
-    "The Moon meets Saturn on 18 December. Stay with us."
-    "Look up after sunset: the bright Moon guides you to Saturn."
-    "No telescope needed to spot Saturn beside the Moon."
-    "A small telescope can reveal the rings of Saturn."
-    "More about the ringed planet is coming up next."
-    "Save the evening of 18 December for the night sky."
-    "Our journey to Saturn and its moons continues shortly."
+    "Stay tuned as the James Webb Space Telescope reveals more of the Universe."
+    "A new window into the cosmos is coming up next."
+    "Journey deeper into space as Webb explores distant cosmic worlds."
+    "From ancient galaxies to stellar nurseries, more discoveries await."
+    "The Universe is still unfolding. Stay with us for the next view."
+    "See the cosmos in extraordinary detail through the eyes of Webb."
+    "Every new observation brings another piece of our cosmic story."
+    "Look deeper into space and further back in cosmic time."
+    "More distant galaxies, brilliant stars, and hidden cosmic structures are ahead."
+    "The next chapter of our journey through the Universe begins shortly."
 )
 
 #############################################
@@ -110,109 +83,39 @@ RETRY_DELAY=5        # seconds between retries
 mkdir -p "$ASSET_DIR"
 
 #############################################
-# apply_theme: sets the colour globals
+# Generate the coordinate-label marker dot once
+# at startup: a small transparent PNG with a
+# gold-filled center and white ring, matching
+# the panel's gold accent color. Used by
+# build_labels_chain() as ffmpeg input index 2.
+# Always generated (cheap, one frame, 20x20) —
+# harmless/unused by ffmpeg on videos that don't
+# have a matching .labels.txt file.
 #############################################
-apply_theme() {
-    CUR_THEME="$1"
-    case "$CUR_THEME" in
-        saturn) ACC_R=232; ACC_G=173; ACC_B=77;  PANEL="0x120C05"; SOFT="0xF6E3BC" ;;
-        lunar)  ACC_R=159; ACC_G=196; ACC_B=255; PANEL="0x060B18"; SOFT="0xDCE8FF" ;;
-        nebula) ACC_R=214; ACC_G=140; ACC_B=255; PANEL="0x10061C"; SOFT="0xF3DDFF" ;;
-        aurora) ACC_R=72;  ACC_G=224; ACC_B=190; PANEL="0x03140F"; SOFT="0xD3FFF2" ;;
-    esac
-    ACCENT=$(printf '0x%02X%02X%02X' "$ACC_R" "$ACC_G" "$ACC_B")
-    DOT_MARKER="$ASSET_DIR/dot_${CUR_THEME}.png"
-    EMBLEM="$ASSET_DIR/emblem_${CUR_THEME}.png"
-}
-
-# Picks the theme for the Nth video of this run
-theme_for() {
-    if [ "$THEME" = "auto" ]; then
-        echo "${THEME_LIST[$(( $1 % ${#THEME_LIST[@]} ))]}"
-    else
-        echo "$THEME"
-    fi
-}
-
-#############################################
-# Generate per-theme artwork once at startup:
-#  - dot marker (coordinate labels)
-#  - emblem: ringed planet + crescent moon
-#############################################
-mkdir -p "$ASSET_DIR"
-FALLBACK_PNG="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-
-make_art() {
-    local d="hypot(X-10,Y-10)"
-    ffmpeg -y -loglevel error -f lavfi -i "color=c=black@0.0:s=20x20" -frames:v 1 \
-        -vf "format=rgba,geq=r='if(lte($d,5),${ACC_R},255)':g='if(lte($d,5),${ACC_G},255)':b='if(lte($d,5),${ACC_B},255)':a='if(lte($d,8),255,0)'" \
-        "$DOT_MARKER" || true
-    [ -s "$DOT_MARKER" ] || echo "$FALLBACK_PNG" | base64 -d > "$DOT_MARKER"
-
-    # Planet disc, centred at (52,50), radius 19
-    local disc="lte(hypot(X/4-52,Y/4-50),19)"
-    # Ring: a flattened ellipse tilted slightly
-    local u="((X/4-52)*0.951-(Y/4-50)*0.309)"
-    local v="((X/4-52)*0.309+(Y/4-50)*0.951)"
-    local rr="hypot($u,$v/0.30)"
-    local ring="between($rr,25,41)*not(between($rr,33,34.5))"
-    local front="$ring*gt($v,0)"
-    local back="$ring*lte($v,0)*not($disc)"
-    # Crescent moon, top-left
-    local moon="lte(hypot(X/4-16,Y/4-17),11)*gt(hypot(X/4-21,Y/4-14),10)"
-    # Banded shading on the planet
-    local band="(0.82+0.18*sin($v*0.55))"
-    ffmpeg -y -loglevel error -f lavfi -i "color=c=black@0.0:s=400x360" -frames:v 1 \
-        -vf "format=rgba,geq=r='if($front,245,if($disc,${ACC_R}*$band,if($back,245,if($moon,238,0))))':g='if($front,232,if($disc,${ACC_G}*$band,if($back,232,if($moon,240,0))))':b='if($front,205,if($disc,${ACC_B}*$band,if($back,205,if($moon,245,0))))':a='if($front,235,if($disc,255,if($back,190,if($moon,255,0))))',scale=100:90:flags=area" \
-        "$EMBLEM" || true
-    [ -s "$EMBLEM" ] || echo "$FALLBACK_PNG" | base64 -d > "$EMBLEM"
-}
-
-for t in "${THEME_LIST[@]}"; do
-    apply_theme "$t"
-    make_art
-done
-apply_theme "$(theme_for 0)"
+DOT_MARKER="dot_marker.png"
+GOLD_R=232; GOLD_G=163; GOLD_B=61
+DOT_VF="format=rgba,geq=r=(if(lte(hypot(X-10\,Y-10)\,5)\,${GOLD_R}\,if(lte(hypot(X-10\,Y-10)\,8)\,255\,0))):g=(if(lte(hypot(X-10\,Y-10)\,5)\,${GOLD_G}\,if(lte(hypot(X-10\,Y-10)\,8)\,255\,0))):b=(if(lte(hypot(X-10\,Y-10)\,5)\,${GOLD_B}\,if(lte(hypot(X-10\,Y-10)\,8)\,255\,0))):a=(if(lte(hypot(X-10\,Y-10)\,8)\,255\,0))"
+ffmpeg -y -f lavfi -i "color=c=black@0.0:s=20x20" -vf "$DOT_VF" -frames:v 1 "$DOT_MARKER" -loglevel error
+if [ ! -s "$DOT_MARKER" ]; then
+    # Guarantee the file always exists and is a valid PNG, even in the
+    # unlikely case the geq-based generation above fails — this is what
+    # gets passed to ffmpeg as a real input on every stream start, so it
+    # must never be missing. Falls back to an invisible 1x1 transparent
+    # pixel (labels would render without a visible dot, but the stream
+    # itself keeps running instead of crashing on a missing input file).
+    echo "WARNING: geq-based marker generation failed — using a blank 1x1 fallback."
+    echo "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" | base64 -d > "$DOT_MARKER"
+fi
 
 #############################################
 # Background clock writer (avoids fragile
 # drawtext %{gmtime} expansion syntax)
 #############################################
-EVENT_EPOCH=$(date -u -d "$EVENT_UTC" +%s)
-
-# write_atomic <file> <text> : drawtext re-reads these files on every frame
-write_atomic() {
-    printf '%s' "$2" > "$1.tmp"
-    mv -f "$1.tmp" "$1"
-}
-
-update_countdown() {
-    local diff=$(( EVENT_EPOCH - $(date -u +%s) ))
-    local label value
-    if [ "$diff" -gt "$EVENT_WINDOW" ]; then
-        label="CONJUNCTION IN"
-        value=$(printf '%dd %02dh %02dm %02ds' $((diff/86400)) $((diff%86400/3600)) $((diff%3600/60)) $((diff%60)))
-    elif [ "$diff" -ge "-$EVENT_WINDOW" ]; then
-        label="IT IS HAPPENING"
-        value="Look up after dark"
-    else
-        label="18 DEC PAIRING"
-        value="Has now passed"
-    fi
-    write_atomic "$ASSET_DIR/cd_label.txt" "$label"
-    write_atomic "$ASSET_DIR/cd_value.txt" "$value"
-}
-
-update_clock() {
-    write_atomic "$ASSET_DIR/clock.txt" "$(date -u +'%d %b %Y  •  %H:%M:%S UTC')"
-}
-
-update_clock
-update_countdown
+date -u +'%d %b %Y  •  %H:%M:%S UTC' > "$ASSET_DIR/clock.txt"
 (
     while true; do
-        update_clock
-        update_countdown
+        date -u +'%d %b %Y  •  %H:%M:%S UTC' > "$ASSET_DIR/clock.txt.tmp"
+        mv -f "$ASSET_DIR/clock.txt.tmp" "$ASSET_DIR/clock.txt"
         sleep 1
     done
 ) &
@@ -231,7 +134,7 @@ if [ "$SHOW_STATS" = true ]; then
         WARNED_ONCE=false
         while true; do
             RESP=$(curl -s "https://www.googleapis.com/youtube/v3/channels?part=statistics&id=${YOUTUBE_CHANNEL_ID}&key=${YOUTUBE_API_KEY}" || true)
-            COUNT=$(echo "$RESP" | grep -o '"subscriberCount"[^"]*"[0-9]*"' | grep -oE '[0-9]+' || true)
+            COUNT=$(echo "$RESP" | grep -o '"subscriberCount"[^"]*"[0-9]*"' | grep -oE '[0-9]+')
             if [ -n "$COUNT" ]; then
                 # Manual comma insertion — locale-independent, so it works
                 # the same regardless of the container's default locale
@@ -272,11 +175,11 @@ if [ "$SHOW_STATS" = true ]; then
         while true; do
             if [ -z "$LIVE_VIDEO_ID" ]; then
                 SEARCH_RESP=$(curl -s "https://www.googleapis.com/youtube/v3/search?part=id&channelId=${YOUTUBE_CHANNEL_ID}&eventType=live&type=video&key=${YOUTUBE_API_KEY}" || true)
-                LIVE_VIDEO_ID=$(echo "$SEARCH_RESP" | grep -o '"videoId": *"[^"]*"' | head -1 | sed -E 's/.*"videoId": *"([^"]*)".*/\1/' || true)
+                LIVE_VIDEO_ID=$(echo "$SEARCH_RESP" | grep -o '"videoId": *"[^"]*"' | head -1 | sed -E 's/.*"videoId": *"([^"]*)".*/\1/')
             fi
             if [ -n "$LIVE_VIDEO_ID" ]; then
                 VRESP=$(curl -s "https://www.googleapis.com/youtube/v3/videos?part=liveStreamingDetails&id=${LIVE_VIDEO_ID}&key=${YOUTUBE_API_KEY}" || true)
-                VIEWERS=$(echo "$VRESP" | grep -o '"concurrentViewers": *"[0-9]*"' | grep -o '[0-9]*' || true)
+                VIEWERS=$(echo "$VRESP" | grep -o '"concurrentViewers": *"[0-9]*"' | grep -o '[0-9]*')
                 if [ -n "$VIEWERS" ] && [ "$VIEWERS" -ge "$VIEWER_MIN_TO_SHOW" ]; then
                     printf '%s watching now' "$VIEWERS" > "$ASSET_DIR/viewers.txt.tmp"
                     mv -f "$ASSET_DIR/viewers.txt.tmp" "$ASSET_DIR/viewers.txt"
@@ -302,57 +205,87 @@ trap 'kill "$CLOCK_PID" 2>/dev/null || true; [ -n "$SUBS_PID" ] && kill "$SUBS_P
 #############################################
 # Static panel text (unchanged across videos)
 #############################################
-printf 'M O O N   M E E T S'             > "$ASSET_DIR/title1.txt"
-printf 'S A T U R N'                     > "$ASSET_DIR/title2.txt"
-printf "T O N I G H T ' S   S K Y"       > "$ASSET_DIR/header.txt"
-printf 'SKY GUIDE  /  NOT A TELESCOPE FEED' > "$ASSET_DIR/eyebrow.txt"
-printf 'SUBSCRIBE for night sky alerts'  > "$ASSET_DIR/cta.txt"
-printf 'DID YOU KNOW'                    > "$ASSET_DIR/fact_label.txt"
+printf 'J A M E S   W E B B'              > "$ASSET_DIR/title1.txt"
+printf 'S P A C E   T E L E S C O P E'    > "$ASSET_DIR/title2.txt"
+printf "T O D A Y ' S   D I S C O V E R Y" > "$ASSET_DIR/header.txt"
+printf 'DEEP SPACE REPORT'                > "$ASSET_DIR/eyebrow.txt"
+printf 'SUBSCRIBE for daily space discoveries' > "$ASSET_DIR/cta.txt"
+printf 'DID YOU KNOW' > "$ASSET_DIR/fact_label.txt"
 
 #############################################
-# Default headline / fact pools (used if
-# saturn_headlines.txt / saturn_facts.txt are
-# missing or empty)
+# Default headline / fact pools (used as a
+# last resort if galaxy_info.txt / facts.txt
+# are missing or empty)
 #############################################
 DEFAULT_HEADLINES=(
-    "The Moon and Saturn pair up in the evening sky on 18 December 2026."
-    "From India, start looking soon after sunset on 18 December."
-    "The Moon will be a bright waxing gibbous, past its first quarter."
-    "Saturn looks like a steady, pale yellow point of light near the Moon."
-    "You can see both the Moon and Saturn with just your eyes."
-    "The pair will be roughly 6 to 7 degrees apart, less than a fist held at arm's length."
-    "On 17 December the Moon also appears in Saturn's part of the sky."
-    "To see Saturn's rings, use a telescope. Your eyes alone cannot show them."
-    "Most telescopes cannot fit the Moon and Saturn in one view this time."
-    "They only look close. Saturn is thousands of times farther away than the Moon."
-    "Find an open spot with a clear view of the sky and check your local weather."
-    "Phone tip: steady your camera on a tripod and lower the exposure for the Moon."
-    "Look for Titan, Saturn's largest moon, as a tiny dot through a telescope."
-    "Never point a telescope or binoculars anywhere near the Sun."
+    "The James Webb Space Telescope continues revealing the Universe in extraordinary infrared detail."
+    "Webb is looking deeper into cosmic history, studying some of the earliest galaxies ever observed."
+    "Astronomers are using Webb to investigate the atmospheres and chemistry of distant exoplanets."
+    "Infrared observations are revealing stellar nurseries hidden behind dense clouds of cosmic dust."
+    "Webb is helping scientists investigate how the first galaxies formed and evolved after the Big Bang."
+    "Distant galaxies observed by Webb are giving astronomers new clues about the evolution of the cosmos."
+    "Webb observations are revealing complex chemistry in the regions where stars and planets are born."
+    "Young planetary systems are helping scientists understand how worlds form around distant stars."
+    "Webb continues studying protoplanetary disks where the building blocks of new planets are taking shape."
+    "Astronomers are using Webb to explore the environments surrounding supermassive black holes."
+    "The Euclid mission is mapping billions of galaxies to investigate the nature of dark matter and dark energy."
+    "The Vera C. Rubin Observatory is beginning a new era of wide-field astronomical observations of the Southern Sky."
+    "Gravitational-wave observatories are opening another window onto violent events across the Universe."
+    "Scientists are combining observations from Webb and other observatories to build a more complete picture of cosmic evolution."
+    "Every deep-space observation adds another piece to the story of how galaxies, stars, and planets came to exist."
 )
 
 DEFAULT_FACTS=(
-    "Saturn is the second largest planet in our Solar System."
-    "Saturn takes about 29 and a half years to orbit the Sun once."
-    "A day on Saturn lasts only about 10 and a half hours."
-    "Saturn's average density is lower than that of water."
-    "Saturn's rings are made mostly of pieces of water ice."
-    "The main rings are very wide, yet in most places very thin."
-    "The Cassini Division is a large gap you can trace between two bright rings."
-    "Galileo first observed Saturn through a telescope in 1610."
-    "Christiaan Huygens worked out that Saturn is surrounded by a ring."
-    "Titan, Saturn's largest moon, is bigger than the planet Mercury."
-    "Titan has lakes and seas of liquid methane and ethane."
-    "Saturn's moon Enceladus sprays jets of water ice into space."
-    "NASA's Cassini spacecraft orbited Saturn from 2004 to 2017."
-    "The Huygens probe landed on Titan in January 2005."
-    "A six sided jet stream circles Saturn's north pole."
-    "Sunlight takes well over an hour to reach Saturn."
-    "Pioneer 11 made the first spacecraft flyby of Saturn in 1979."
-    "The Moon is about 384,400 kilometers from Earth on average."
-    "The Moon is slowly moving away from Earth, about 3.8 centimeters a year."
-    "A conjunction is a line of sight effect. The two objects are not really close."
-    "The Moon passes Saturn in our sky about once every month."
+    "The Universe is approximately 13.8 billion years old."
+    "A light-year is the distance light travels in one year, about 9.46 trillion kilometers."
+    "The James Webb Space Telescope observes the Universe primarily in infrared wavelengths."
+    "Webb can observe extremely distant galaxies whose light has traveled for more than 13 billion years."
+    "Webb studies the atmospheres of exoplanets by analyzing how their atmospheres interact with starlight."
+    "Infrared astronomy allows Webb to see through some clouds of cosmic dust that block visible light."
+    "Webb is studying how stars and planetary systems form inside clouds of gas and dust."
+    "Some early galaxies observed by Webb existed within the first few hundred million years of cosmic history."
+    "Astronomers use Webb to investigate how galaxies assembled and evolved over billions of years."
+    "The Milky Way contains hundreds of billions of stars."
+    "The observable Universe contains an enormous number of galaxies, each containing millions to trillions of stars."
+    "The Sun contains about 99.8 percent of the mass of the Solar System."
+    "Jupiter is the largest planet in our Solar System."
+    "Mars is home to Olympus Mons, the largest known volcano in the Solar System."
+    "Saturn's spectacular rings are made primarily of water-ice particles mixed with rock and dust."
+    "Venus is the hottest planet in the Solar System because of its powerful greenhouse effect."
+    "Mercury experiences extreme temperature differences between its day and night sides."
+    "Neptune has the fastest planetary winds measured in the Solar System, exceeding 2,000 kilometers per hour."
+    "Uranus rotates with an extreme axial tilt of about 98 degrees, making it appear to rotate on its side."
+    "Earth is currently the only planet known to naturally support life."
+    "The Moon is slowly moving away from Earth at an average rate of about 3.8 centimeters per year."
+    "The International Space Station orbits Earth at roughly 28,000 kilometers per hour."
+    "Neutron stars pack more mass than the Sun into a sphere only a few tens of kilometers across."
+    "A black hole's event horizon marks the boundary beyond which light cannot escape."
+    "At the center of the Milky Way lies a supermassive black hole called Sagittarius A*."
+    "Gravitational waves are ripples in spacetime produced by accelerating massive objects, including merging black holes."
+    "Dark matter does not emit or reflect light in a way we can directly detect, but its gravitational effects reveal its presence."
+    "Dark energy is the name given to the unknown component associated with the accelerating expansion of the Universe."
+    "The Milky Way and Andromeda galaxies are expected to interact and eventually merge over billions of years."
+    "A supernova is a powerful stellar explosion associated with the death of certain massive stars and other stellar events."
+    "The core of the Sun reaches temperatures of roughly 15 million degrees Celsius."
+    "Proxima Centauri is the closest known star to the Sun, at about 4.24 light-years away."
+    "Thousands of exoplanets have been confirmed beyond our Solar System."
+    "Exoplanets range from enormous gas giants to rocky worlds and planets with unusual atmospheric compositions."
+    "Galaxies are connected across the Universe by a vast cosmic web of filaments, walls, and enormous voids."
+    "Einstein's theory of relativity predicts that clocks run more slowly in stronger gravitational fields."
+    "Voyager 1 is the most distant human-made spacecraft from Earth."
+    "Voyager 1 crossed the heliopause and entered interstellar space in 2012."
+    "Earth's magnetic field helps shield the planet from charged particles carried by the solar wind."
+    "Auroras occur when energetic charged particles interact with gases in Earth's upper atmosphere."
+    "Webb has produced some of the deepest and most detailed infrared observations of the distant Universe."
+    "Webb is helping astronomers investigate how the earliest galaxies formed and evolved."
+    "Some early galaxies observed by Webb appear surprisingly bright and massive, providing important tests for galaxy-formation models."
+    "Star-forming nebulae contain enormous clouds of gas and dust where new stars can form."
+    "The asteroid belt between Mars and Jupiter contains millions of rocky bodies of different sizes."
+    "Comets are icy bodies that can develop bright comas and tails when heated by the Sun."
+    "Pulsars are rapidly rotating neutron stars that produce beams of electromagnetic radiation."
+    "The Event Horizon Telescope produced the first image of a black hole's shadow in 2019."
+    "In 2022, the Event Horizon Telescope revealed the first image of Sagittarius A*, the black hole at the center of our galaxy."
+    "The search for potentially habitable exoplanets is one of the major goals of modern astronomy."
 )
 
 #############################################
@@ -373,8 +306,8 @@ DEFAULT_FACTS=(
 # edges) are computed automatically.
 #
 # Visual style matches the rest of the panel:
-# accent marker dot (uses the
-# pre-rendered per-theme dot PNG), accent
+# gold-ring/white marker dot (uses the
+# pre-rendered dot_marker.png), gold-tinted
 # connector line, and a label box with a gold
 # accent bar + thin gold outline (same language
 # as the CTA box).
@@ -542,13 +475,13 @@ build_labels_chain() {
         local n1="lbl${idx}_dot" n2="lbl${idx}_v" n3="lbl${idx}_h" n4="lbl${idx}_bg" n5="lbl${idx}_bar" n6="lbl${idx}_outline" n7="lbl${idx}_txt"
 
         # Gold-tinted connector line (right-angle: vertical then horizontal)
-        LABELS_CHAIN+="[${prev}]drawbox=x=${x}:y=${seg_y_top}:w=2:h=${seg_h}:color=${ACCENT}@0.85:t=fill[${n2}];"
-        LABELS_CHAIN+="[${n2}]drawbox=x=${h_left}:y=${box_y}:w=${h_w}:h=2:color=${ACCENT}@0.85:t=fill[${n3}];"
+        LABELS_CHAIN+="[${prev}]drawbox=x=${x}:y=${seg_y_top}:w=2:h=${seg_h}:color=${GOLD}@0.85:t=fill[${n2}];"
+        LABELS_CHAIN+="[${n2}]drawbox=x=${h_left}:y=${box_y}:w=${h_w}:h=2:color=${GOLD}@0.85:t=fill[${n3}];"
         # Label box: dark fill + gold accent bar (left edge) + thin gold outline
         LABELS_CHAIN+="[${n3}]drawbox=x=${box_x}:y=${box_y}:w=${box_w}:h=${BOX_H}:color=black@0.78:t=fill[${n4}];"
-        LABELS_CHAIN+="[${n4}]drawbox=x=${box_x}:y=${box_y}:w=${ACCENT_W}:h=${BOX_H}:color=${ACCENT}:t=fill[${n5}];"
-        LABELS_CHAIN+="[${n5}]drawbox=x=${box_x}:y=${box_y}:w=${box_w}:h=${BOX_H}:color=${ACCENT}@0.5:t=1[${n6}];"
-        LABELS_CHAIN+="[${n6}]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/label${idx}.txt:expansion=none:fontcolor=white:fontsize=${LABEL_FONTSIZE}:x=$((box_x + ACCENT_W + LABEL_PAD_L)):y=$((box_y + (BOX_H - LABEL_FONTSIZE) / 2)):${SHADOW}[${n7}];"
+        LABELS_CHAIN+="[${n4}]drawbox=x=${box_x}:y=${box_y}:w=${ACCENT_W}:h=${BOX_H}:color=${GOLD}:t=fill[${n5}];"
+        LABELS_CHAIN+="[${n5}]drawbox=x=${box_x}:y=${box_y}:w=${box_w}:h=${BOX_H}:color=${GOLD}@0.5:t=1[${n6}];"
+        LABELS_CHAIN+="[${n6}]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/label${idx}.txt:fontcolor=white:fontsize=${LABEL_FONTSIZE}:x=$((box_x + ACCENT_W + LABEL_PAD_L)):y=$((box_y + (BOX_H - LABEL_FONTSIZE) / 2)):${SHADOW}[${n7}];"
         # Circular gold-ring/white marker dot, overlaid on top of everything
         LABELS_CHAIN+="[${n7}][dm${idx}]overlay=x=$((x - 8)):y=$((y - 8))[${n1}];"
 
@@ -574,7 +507,7 @@ build_labels_chain() {
 # content to match a specific video.
 #
 # Otherwise falls back to the shared pool
-# (saturn_headlines.txt / saturn_facts.txt / built-in
+# (galaxy_info.txt / facts.txt / built-in
 # defaults), shuffled into a fresh random order
 # each video so the panel doesn't feel like a
 # static banner repeating identically on every
@@ -624,20 +557,16 @@ prepare_video_content() {
     fi
     if [ "${#FACTS[@]}" -eq 0 ]; then
         local fpool=()
-        if [ -f "$FACTS_FILE" ]; then
+        if [ -f "facts.txt" ]; then
             while IFS= read -r line; do
                 [ -n "$(echo "$line" | tr -d '[:space:]')" ] && fpool+=("$line")
-            done < "$FACTS_FILE"
+            done < "facts.txt"
         fi
         [ "${#fpool[@]}" -eq 0 ] && fpool=("${DEFAULT_FACTS[@]}")
         while IFS= read -r line; do
             FACTS+=("$line")
         done < <(printf '%s\n' "${fpool[@]}" | shuf)
     fi
-
-    # Trim to what fits on screen / what the runner can render smoothly
-    RAW_LINES=("${RAW_LINES[@]:0:$MAX_HEADLINES}")
-    FACTS=("${FACTS[@]:0:$MAX_FACTS}")
 
     N=${#RAW_LINES[@]}
     CYCLE=$((N * SLOT))
@@ -679,43 +608,38 @@ prepare_video_content() {
     #########################################
     # Rebuild BASE_CHAIN for this video's content
     #########################################
-    # Inputs: 0 = video, 1 = emblem, 2 = label dot, 3 = overlay.png (optional)
-    # The video is the base layer, so the stream ends when the video ends.
-    CHAIN="[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30"
-    if [ "$OVERLAY_ON_TOP" = true ]; then
-        CHAIN+="[video];[3:v]scale=1280:720:flags=fast_bilinear,format=rgba[ovl];[video][ovl]overlay=0:0[base];"
-    else
-        CHAIN+="[base];"
-    fi
+    CHAIN="[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black[video];"
+    CHAIN+="[1:v]scale=1280:720:flags=fast_bilinear[ovl];"
+    CHAIN+="[ovl][video]overlay=0:0[base];"
 
     # Optional coordinate-based callout labels for this video, drawn onto
     # the raw video before the panel/UI so the panel stays on top.
     build_labels_chain "$url"
     CHAIN+="$LABELS_CHAIN"
 
-    CHAIN+="${LABELS_OUT}drawbox=x=0:y=0:w=333:h=720:color=${PANEL}@0.72:t=fill[p1];"
-    CHAIN+="[p1]drawbox=x=333:y=0:w=4:h=720:color=${PANEL}@0.50:t=fill[p2];"
-    CHAIN+="[p2]drawbox=x=337:y=0:w=4:h=720:color=${PANEL}@0.32:t=fill[p3];"
-    CHAIN+="[p3]drawbox=x=341:y=0:w=4:h=720:color=${PANEL}@0.16:t=fill[p4];"
-    CHAIN+="[p4]drawbox=x=0:y=0:w=347:h=4:color=${ACCENT}@0.95:t=fill[p5];"
-    CHAIN+="[p5]drawbox=x=345:y=0:w=2:h=720:color=${ACCENT}@0.6:t=fill[p6];"
+    CHAIN+="${LABELS_OUT}drawbox=x=0:y=0:w=333:h=720:color=black@0.60:t=fill[p1];"
+    CHAIN+="[p1]drawbox=x=333:y=0:w=4:h=720:color=black@0.45:t=fill[p2];"
+    CHAIN+="[p2]drawbox=x=337:y=0:w=4:h=720:color=black@0.30:t=fill[p3];"
+    CHAIN+="[p3]drawbox=x=341:y=0:w=4:h=720:color=black@0.15:t=fill[p4];"
+    CHAIN+="[p4]drawbox=x=0:y=0:w=347:h=4:color=${GOLD}@0.9:t=fill[p5];"
+    CHAIN+="[p5]drawbox=x=345:y=0:w=2:h=720:color=${GOLD}@0.6:t=fill[p6];"
 
     CHAIN+="[p6]drawbox=x=27:y=28:w=11:h=11:color=${RED}:t=fill:enable='lt(mod(t\,1)\,0.6)'[p7];"
     CHAIN+="[p7]drawtext=fontfile=${FONT}:text='LIVE':fontcolor=white:fontsize=30:x=44:y=19[p8];"
 
-    CHAIN+="[p8]drawtext=fontfile=${FONT}:text='${CREDIT_TEXT}':fontcolor=white@0.85:fontsize=15:x=313-text_w:y=19[p9];"
-    CHAIN+="[p9]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/clock.txt:reload=1:fontcolor=${ACCENT}:fontsize=13:x=33:y=58[p10];"
-    CHAIN+="[p10]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/subs.txt:reload=1:fontcolor=white@0.75:fontsize=12:x=33:y=75[p10b];"
-    CHAIN+="[p10b]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/viewers.txt:reload=1:fontcolor=white@0.75:fontsize=12:x=313-text_w:y=75[p10c];"
+    CHAIN+="[p8]drawtext=fontfile=${FONT}:text='Credits\: NASA':fontcolor=white@0.85:fontsize=15:x=313-text_w:y=19[p9];"
+    CHAIN+="[p9]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/clock.txt:reload=1:fontcolor=${GOLD}:fontsize=14:x=313-text_w:y=39[p10];"
+    CHAIN+="[p10]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/subs.txt:reload=1:fontcolor=white@0.75:fontsize=13:x=313-text_w:y=57[p10b];"
+    CHAIN+="[p10b]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/viewers.txt:reload=1:fontcolor=white@0.75:fontsize=13:x=313-text_w:y=75[p10c];"
 
     CHAIN+="[p10c]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/title1.txt:fontcolor=white:fontsize=23:x=33:y=95:${SHADOW}[p11];"
-    CHAIN+="[p11]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/title2.txt:fontcolor=${ACCENT}:fontsize=22:x=33:y=124:${SHADOW}[p12];"
+    CHAIN+="[p11]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/title2.txt:fontcolor=white@0.85:fontsize=17:x=33:y=124:${SHADOW}[p12];"
     CHAIN+="[p12]drawbox=x=33:y=155:w=280:h=2:color=white@0.3:t=fill[p13];"
 
-    CHAIN+="[p13]drawbox=x=33:y=171:w=8:h=8:color=${ACCENT}:t=fill[p14];"
-    CHAIN+="[p14]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/header.txt:fontcolor=${ACCENT}:fontsize=15:x=49:y=168[p15];"
+    CHAIN+="[p13]drawbox=x=33:y=171:w=8:h=8:color=${GOLD}:t=fill[p14];"
+    CHAIN+="[p14]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/header.txt:fontcolor=${GOLD}:fontsize=15:x=49:y=168[p15];"
 
-    CHAIN+="[p15]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/eyebrow.txt:fontcolor=${SOFT}@0.7:fontsize=11:x=33:y=210[p16];"
+    CHAIN+="[p15]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/eyebrow.txt:fontcolor=${GOLD}@0.85:fontsize=12:x=33:y=210[p16];"
 
     local prev="p16"
     for i in "${!RAW_LINES[@]}"; do
@@ -724,13 +648,13 @@ prepare_video_content() {
         local end=$((start + SLOT))
         local nxt="h${idx}"
         local ALPHA="if(between(mod(t\,${CYCLE})\,${start}\,${end})\,if(lt(mod(t\,${CYCLE})-${start}\,0.6)\,(mod(t\,${CYCLE})-${start})/0.6\,if(gt(mod(t\,${CYCLE})-${start}\,${SLOT}-0.6)\,(${end}-mod(t\,${CYCLE}))/0.6\,1))\,0)"
-        CHAIN+="[${prev}]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/headline${idx}.txt:fontcolor=white:fontsize=${HEADLINE_FONTSIZE}:line_spacing=${HEADLINE_LINE_SPACING}:x=33:y=${HEADLINE_Y}:alpha='${ALPHA}':enable='between(mod(t\,${CYCLE})\,${start}\,${end})':expansion=none:${SHADOW}[${nxt}];"
+        CHAIN+="[${prev}]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/headline${idx}.txt:fontcolor=white:fontsize=${HEADLINE_FONTSIZE}:line_spacing=${HEADLINE_LINE_SPACING}:x=33:y=${HEADLINE_Y}:alpha='${ALPHA}':${SHADOW}[${nxt}];"
         prev="$nxt"
     done
 
     CHAIN+="[${prev}]drawtext=fontfile=${FONT}:text='STORY PROGRESS':fontcolor=white@0.35:fontsize=9:x=33:y=$((PROGRESS_Y - 15))[pgcap];"
     CHAIN+="[pgcap]drawbox=x=33:y=${PROGRESS_Y}:w=280:h=2:color=white@0.15:t=fill[pg1];"
-    CHAIN+="[pg1]drawbox=x=33:y=${PROGRESS_Y}:w='280*(mod(t\,${SLOT}))/${SLOT}':h=2:color=${ACCENT}:t=fill[pg2];"
+    CHAIN+="[pg1]drawbox=x=33:y=${PROGRESS_Y}:w='280*(mod(t\,${SLOT}))/${SLOT}':h=2:color=${GOLD}:t=fill[pg2];"
     prev="pg2"
 
     for i in "${!RAW_LINES[@]}"; do
@@ -749,17 +673,17 @@ prepare_video_content() {
         local end=$((start + SLOT))
         local ENABLE="between(mod(t\,${CYCLE})\,${start}\,${end})"
         if [ "$i" -eq "$last" ]; then
-            CHAIN+="[${prev}]drawbox=x=${x}:y=${DOTS_Y}:w=7:h=7:color=${ACCENT}:t=fill:enable='${ENABLE}'[pdotend];"
+            CHAIN+="[${prev}]drawbox=x=${x}:y=${DOTS_Y}:w=7:h=7:color=${GOLD}:t=fill:enable='${ENABLE}'[pdotend];"
             prev="pdotend"
         else
             local nxt="da${idx}"
-            CHAIN+="[${prev}]drawbox=x=${x}:y=${DOTS_Y}:w=7:h=7:color=${ACCENT}:t=fill:enable='${ENABLE}'[${nxt}];"
+            CHAIN+="[${prev}]drawbox=x=${x}:y=${DOTS_Y}:w=7:h=7:color=${GOLD}:t=fill:enable='${ENABLE}'[${nxt}];"
             prev="$nxt"
         fi
     done
 
-    CHAIN+="[${prev}]drawbox=x=33:y=${FACT_DIVIDER_Y}:w=280:h=2:color=${ACCENT}@0.4:t=fill[fp1];"
-    CHAIN+="[fp1]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/fact_label.txt:fontcolor=${ACCENT}@0.85:fontsize=12:x=33:y=${FACT_LABEL_Y}[fp2];"
+    CHAIN+="[${prev}]drawbox=x=33:y=${FACT_DIVIDER_Y}:w=280:h=2:color=${GOLD}@0.4:t=fill[fp1];"
+    CHAIN+="[fp1]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/fact_label.txt:fontcolor=${GOLD}@0.85:fontsize=12:x=33:y=${FACT_LABEL_Y}[fp2];"
     prev="fp2"
     for i in "${!FACTS[@]}"; do
         idx=$((i + 1))
@@ -767,7 +691,7 @@ prepare_video_content() {
         local end=$((start + FACT_SLOT))
         local nxt="f${idx}"
         local FALPHA="if(between(mod(t\,${FACT_CYCLE})\,${start}\,${end})\,if(lt(mod(t\,${FACT_CYCLE})-${start}\,0.6)\,(mod(t\,${FACT_CYCLE})-${start})/0.6\,if(gt(mod(t\,${FACT_CYCLE})-${start}\,${FACT_SLOT}-0.6)\,(${end}-mod(t\,${FACT_CYCLE}))/0.6\,1))\,0)"
-        CHAIN+="[${prev}]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/fact${idx}.txt:fontcolor=${SOFT}:fontsize=16:line_spacing=7:x=33:y=${FACT_TEXT_Y}:alpha='${FALPHA}':enable='between(mod(t\,${FACT_CYCLE})\,${start}\,${end})':expansion=none[${nxt}];"
+        CHAIN+="[${prev}]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/fact${idx}.txt:fontcolor=white@0.9:fontsize=16:line_spacing=7:x=33:y=${FACT_TEXT_Y}:alpha='${FALPHA}'[${nxt}];"
         prev="$nxt"
     done
 
@@ -793,7 +717,7 @@ build_final_filter() {
     local COUNTDOWN_ENABLE="not(${CTA_ENABLE})"
 
     tail+="[${FACT_END}]drawbox=x=733:y=620:w=507:h=43:color=black@0.75:t=fill[cta_bg];"
-    tail+="[cta_bg]drawbox=x=733:y=620:w=4:h=43:color=${ACCENT}:t=fill[cta_bar];"
+    tail+="[cta_bg]drawbox=x=733:y=620:w=4:h=43:color=${GOLD}:t=fill[cta_bar];"
     tail+="[cta_bar]drawbox=x=755:y=636:w=11:h=11:color=${RED}:t=fill:enable='${CTA_ENABLE}'[cta_dot];"
     tail+="[cta_dot]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/cta.txt:fontcolor=white:fontsize=19:x=773:y=633:alpha='${CTA_ALPHA}'[cta_sub];"
 
@@ -804,43 +728,24 @@ build_final_filter() {
     fi
 
     tail+="[cta_final]drawbox=x=0:y=680:w=1280:h=40:color=black@0.72:t=fill[tk1];"
-    tail+="[tk1]drawbox=x=0:y=680:w=1280:h=2:color=${ACCENT}@0.9:t=fill[tk2];"
+    tail+="[tk1]drawbox=x=0:y=680:w=1280:h=2:color=${GOLD}@0.9:t=fill[tk2];"
     tail+="[tk2]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/ticker.txt:fontcolor=white:fontsize=17:borderw=2:bordercolor=black@0.6:y=695:x='w-mod(t*${TICKER_SPEED}\,text_w+w)'[tk3];"
     tail+="[tk3]drawbox=x=0:y=680:w=120:h=40:color=black@0.85:t=fill[tk4];"
-    tail+="[tk4]drawbox=x=0:y=682:w=113:h=38:color=${ACCENT}:t=fill[tk5];"
+    tail+="[tk4]drawbox=x=0:y=682:w=113:h=38:color=${GOLD}:t=fill[tk5];"
     tail+="[tk5]drawtext=fontfile=${FONT}:text='BULLETIN':fontcolor=black:fontsize=16:x=17:y=695[tk6];"
 
     tail+="[tk6]drawtext=fontfile=${FONT}:text='${CHANNEL_NAME}':fontcolor=white@0.45:fontsize=15:borderw=1.5:bordercolor=black@0.7:x=353:y=655[wm1];"
 
-    # Event card (top right): emblem + live countdown
-    tail+="[wm1]drawbox=x=904:y=20:w=356:h=96:color=${PANEL}@0.80:t=fill[ec1];"
-    tail+="[ec1]drawbox=x=904:y=20:w=356:h=96:color=${ACCENT}@0.55:t=1[ec2];"
-    tail+="[ec2]drawbox=x=904:y=20:w=356:h=3:color=${ACCENT}:t=fill[ec3];"
-    tail+="[ec3][1:v]overlay=x=912:y=24[ec4];"
-    tail+="[ec4]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/cd_label.txt:reload=1:fontcolor=${ACCENT}:fontsize=13:x=1024:y=36[ec5];"
-    tail+="[ec5]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/cd_value.txt:reload=1:fontcolor=white:fontsize=21:x=1024:y=58:${SHADOW}[ec6];"
-    tail+="[ec6]drawtext=fontfile=${FONT}:text='18 Dec 2026  |  after sunset':fontcolor=${SOFT}@0.8:fontsize=12:x=1024:y=91[ec7];"
+    # Pulsing ring around the subscribe icon (baked into overlay.png at
+    # SUB_ICON_X/SUB_ICON_Y) — visible for 1s out of every 3s, so it
+    # catches the eye without being a constant distraction.
+    local SUB_PULSE_ENABLE="lt(mod(t\,3)\,1)"
+    local sub_ring_x=$((SUB_ICON_X - SUB_ICON_R))
+    local sub_ring_y=$((SUB_ICON_Y - SUB_ICON_R))
+    local sub_ring_d=$((SUB_ICON_R * 2))
+    tail+="[wm1]drawbox=x=${sub_ring_x}:y=${sub_ring_y}:w=${sub_ring_d}:h=${sub_ring_d}:color=${GOLD}@0.9:t=3:enable='${SUB_PULSE_ENABLE}'[wm2];"
 
-    # Twinkling stars in the empty parts of the panel
-    local prev="ec7" k=0 star sx sy period
-    for star in 20:80:3 322:150:4 305:205:5 18:300:7 326:420:3 16:560:5 320:610:4 14:660:6; do
-        IFS=':' read -r sx sy period <<< "$star"
-        tail+="[${prev}]drawbox=x=${sx}:y=${sy}:w=2:h=2:color=${SOFT}@0.9:t=fill:enable='lt(mod(t+${k}\,${period})\,1.2)'[st${k}];"
-        prev="st${k}"
-        k=$((k + 1))
-    done
-
-    # Pulsing ring around the subscribe icon in overlay.png (only meaningful
-    # when the overlay is actually visible)
-    if [ "$OVERLAY_ON_TOP" = true ]; then
-        local sub_ring_x=$((SUB_ICON_X - SUB_ICON_R))
-        local sub_ring_y=$((SUB_ICON_Y - SUB_ICON_R))
-        local sub_ring_d=$((SUB_ICON_R * 2))
-        tail+="[${prev}]drawbox=x=${sub_ring_x}:y=${sub_ring_y}:w=${sub_ring_d}:h=${sub_ring_d}:color=${ACCENT}@0.9:t=3:enable='lt(mod(t\,3)\,1)'[ring];"
-        prev="ring"
-    fi
-
-    tail+="[${prev}]drawbox=x=0:y=0:w=1280:h=720:color=${ACCENT}@0.35:t=2[final]"
+    tail+="[wm2]drawbox=x=0:y=0:w=1280:h=720:color=black@0.5:t=2[final]"
 
     echo "$tail"
 }
@@ -877,38 +782,26 @@ run_bumper() {
     fade_out_start=$(awk -v d="$BUMPER_DURATION" 'BEGIN{print d - 0.6}')
 
     local BFILTER
-    BFILTER="[0:v]drawbox=x=0:y=0:w=1280:h=720:color=${PANEL}:t=fill[b0];"
-    local prev="b0" k=0 star sx sy period
-    for star in 90:110:3 210:560:4 330:200:5 450:640:3 560:90:6 760:600:4 880:140:3 990:520:5 1110:250:4 1190:640:6 150:380:5 1060:80:3; do
-        IFS=':' read -r sx sy period <<< "$star"
-        BFILTER+="[${prev}]drawbox=x=${sx}:y=${sy}:w=3:h=3:color=${SOFT}@0.9:t=fill:enable='lt(mod(t+${k}*0.4\,${period})\,1.8)'[s${k}];"
-        prev="s${k}"
-        k=$((k + 1))
-    done
-    BFILTER+="[1:v]scale=200:180:flags=lanczos[big];"
-    BFILTER+="[${prev}][big]overlay=x=540:y=62[b1];"
+    BFILTER="[0:v]scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720[bg];"
+    BFILTER+="[bg]drawbox=x=0:y=0:w=1280:h=720:color=black@0.55:t=fill[b1];"
     BFILTER+="[b1]drawbox=x=27:y=28:w=11:h=11:color=${RED}:t=fill:enable='lt(mod(t\,1)\,0.6)'[b2];"
     BFILTER+="[b2]drawtext=fontfile=${FONT}:text='LIVE':fontcolor=white:fontsize=30:x=44:y=19[b3];"
-    BFILTER+="[b3]drawtext=fontfile=${FONT}:text='UP NEXT':fontcolor=${ACCENT}:fontsize=22:x=(w-text_w)/2:y=275[b4];"
-    BFILTER+="[b4]drawbox=x=440:y=316:w=400:h=2:color=${ACCENT}@0.8:t=fill[b5];"
-    BFILTER+="[b5]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/bumper_title.txt:expansion=none:fontcolor=white:fontsize=34:line_spacing=8:x=(w-text_w)/2:y=345:${SHADOW}[b6];"
-    BFILTER+="[b6]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/bumper_sub.txt:expansion=none:fontcolor=${SOFT}:fontsize=19:x=(w-text_w)/2:y=480[b7];"
-    BFILTER+="[b7]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/cd_value.txt:reload=1:fontcolor=${ACCENT}:fontsize=24:x=(w-text_w)/2:y=545[b8a];"
-    BFILTER+="[b8a]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/cd_label.txt:reload=1:fontcolor=white@0.6:fontsize=13:x=(w-text_w)/2:y=522[b8];"
-    BFILTER+="[b8]drawtext=fontfile=${FONT}:text='${CHANNEL_NAME}':fontcolor=white@0.4:fontsize=14:x=(w-text_w)/2:y=600[b9];"
-    BFILTER+="[b9]fade=t=in:st=0:d=0.5,fade=t=out:st=${fade_out_start}:d=0.6[final]"
+    BFILTER+="[b3]drawbox=x=0:y=313:w=1280:h=2:color=${GOLD}@0.8:t=fill[b4];"
+    BFILTER+="[b4]drawtext=fontfile=${FONT}:text='UP NEXT':fontcolor=${GOLD}:fontsize=22:x=(w-text_w)/2:y=260[b5];"
+    BFILTER+="[b5]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/bumper_title.txt:fontcolor=white:fontsize=36:line_spacing=8:x=(w-text_w)/2:y=347:${SHADOW}[b6];"
+    BFILTER+="[b6]drawtext=fontfile=${FONT}:textfile=${ASSET_DIR}/bumper_sub.txt:fontcolor=white@0.75:fontsize=18:x=(w-text_w)/2:y=427[b7];"
+    BFILTER+="[b7]drawtext=fontfile=${FONT}:text='${CHANNEL_NAME}':fontcolor=white@0.4:fontsize=14:x=(w-text_w)/2:y=470[b8];"
+    BFILTER+="[b8]fade=t=in:st=0:d=0.5,fade=t=out:st=${fade_out_start}:d=0.6[final]"
 
     ffmpeg \
     -hide_banner \
     -loglevel warning \
-    -re \
-    -f lavfi -t "$BUMPER_DURATION" -i "color=c=black:s=1280x720:r=30" \
-    -loop 1 -framerate 30 -t "$BUMPER_DURATION" -i "$EMBLEM" \
+    -loop 1 -t "$BUMPER_DURATION" -i overlay.png \
     -f lavfi -t "$BUMPER_DURATION" -i anullsrc=r=48000:cl=stereo \
     -filter_complex "$BFILTER" \
     -map "[final]" \
-    -map 2:a \
-    -r 30 \
+    -map 1:a \
+    -r 24 \
     -s 1280x720 \
     -c:v libx264 \
     -preset ultrafast \
@@ -960,15 +853,6 @@ run_video() {
     local filter
     filter=$(build_final_filter "$duration")
 
-    local net_opts=()
-    if [[ "$url" =~ ^https?:// ]]; then
-        net_opts=(-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5)
-    fi
-    local overlay_input=()
-    if [ "$OVERLAY_ON_TOP" = true ]; then
-        overlay_input=(-loop 1 -framerate 30 -i overlay.png)
-    fi
-
     while [ "$attempt" -le "$MAX_RETRIES" ]; do
         echo "----------------------------------------"
         echo "Streaming (attempt ${attempt}/${MAX_RETRIES}):"
@@ -979,12 +863,13 @@ run_video() {
         ffmpeg \
         -hide_banner \
         -loglevel info \
-        "${net_opts[@]}" \
+        -reconnect 1 \
+        -reconnect_streamed 1 \
+        -reconnect_delay_max 5 \
         -re \
         -i "$url" \
-        -loop 1 -framerate 30 -i "$EMBLEM" \
-        -loop 1 -framerate 30 -i "$DOT_MARKER" \
-        "${overlay_input[@]}" \
+        -loop 1 -i overlay.png \
+        -loop 1 -i "$DOT_MARKER" \
         -filter_complex "$filter" \
         -map "[final]" \
         -map 0:a? \
@@ -1057,23 +942,15 @@ if [ "$NUM_URLS" -gt 1 ]; then
     done
 fi
 
-PLAY_COUNT=0
 while true; do
     for ((i = 0; i < NUM_URLS; i++)); do
         url="${URLS[$i]}"
         next_idx=$(( (i + 1) % NUM_URLS ))
         next_url="${URLS[$next_idx]}"
 
-        apply_theme "$(theme_for "$PLAY_COUNT")"
-        echo "Theme: $CUR_THEME"
-
-        # "|| ..." stops set -e from ending the whole stream after one bad video
-        run_video "$url" || echo "Skipping failed video."
-        PLAY_COUNT=$((PLAY_COUNT + 1))
+        run_video "$url"
 
         if [ "$ENABLE_BUMPER" = true ]; then
-            # The bumper already uses the next video's theme
-            apply_theme "$(theme_for "$PLAY_COUNT")"
             run_bumper "$next_url"
         fi
 
